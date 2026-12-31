@@ -1,0 +1,42 @@
+name: Collect MQTT Retained Messages
+
+on:
+  schedule:
+    - cron: "*/30 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: retained-message-collector
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependency
+        run: pip install "paho-mqtt>=2,<3"
+
+      - name: Collect retained messages into data.json
+        run: python collect_retained.py
+
+      - name: Commit GitHub data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data.json retained-topics.txt
+          git diff --cached --quiet || git commit -m "Update retained chat data"
+          git push
+
+      - name: Clear MQTT retained messages after successful GitHub save
+        run: python clear_retained.py
