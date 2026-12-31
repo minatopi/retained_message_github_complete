@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MQTT Chat PRO</title>
+<script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+<style>
+*{box-sizing:border-box}body{font-family:system-ui,sans-serif;background:#eef0f3;color:#222;margin:0;padding:20px}
+#app{max-width:900px;margin:auto}#setup,#chat,#memberPanel{background:#fff;border:1px solid #ddd;border-radius:12px;padding:14px}
+#setup{display:flex;gap:8px;flex-wrap:wrap}input{padding:10px;border:1px solid #ccc;border-radius:8px;min-width:0}
+#setup input{flex:1}button{padding:9px 13px;border:0;border-radius:8px;background:#4a7dff;color:white;cursor:pointer}
+button:disabled{opacity:.5;cursor:not-allowed}#top{display:none;margin:12px 0}#main{display:grid;grid-template-columns:minmax(0,1fr) 190px;gap:14px}
+#chat{height:55vh;min-height:340px;overflow:auto}.system{text-align:center;color:#777;margin:8px}
+.message-wrap{display:flex;flex-direction:column;width:fit-content;max-width:80%;margin:8px 0}.message-wrap.me{margin-left:auto;align-items:flex-end}
+.msg{padding:9px 12px;border-radius:12px;background:#e8f1ff;overflow-wrap:anywhere}.msg.me{background:#d9ffd9}
+.time{font-size:11px;color:#888;margin-top:2px}#composer{display:flex;gap:6px;margin-top:10px}#composer input{flex:1}
+#memberPanel h3{margin:0 0 8px}#memberList{padding-left:18px}#status{font-size:12px;color:#666;margin-top:8px}
+@media(max-width:650px){body{padding:10px}#main{grid-template-columns:1fr}#memberPanel{order:-1}#chat{height:50vh}}
+</style>
+</head>
+<body><div id="app">
+<h2>MQTT Chat PRO</h2>
+<div id="setup">
+<input id="setName" maxlength="32" placeholder="ユーザー名">
+<input id="setRoom" maxlength="64" value="room" placeholder="参加するチャット">
+<button id="startButton">開始</button>
+</div>
+<div id="top"><b id="profile"></b>　<button id="reloadButton">GitHub履歴を再読込</button></div>
+<div id="main">
+<section>
+<div id="users">開始ボタンを押してください</div>
+<div id="chat"></div>
+<div id="composer"><input id="msg" placeholder="メッセージ"><button id="sendButton" disabled>送信</button></div>
+<div id="status">未接続</div>
+</section>
+<aside id="memberPanel"><h3>参加者</h3><ul id="memberList"></ul></aside>
+</div></div>
+<script>
+/*
+  GitHub Pages の data.json を読み込みます。
+  ブラウザは MQTT Retained Message に一時保存し、GitHub Actions が定期回収します。
+*/
+const CONFIG={
+  mqttUrl:"wss://broker.hivemq.com:8884/mqtt",
+  githubDataUrl:"https://raw.githubusercontent.com/OWNER/REPO/BRANCH/data.json",
+  topicPrefix:"retained-chat-v1"
+};
+const clientId="web-"+crypto.randomUUID();
+let client=null,room="",userName="",started=false;
+const chat=document.getElementById("chat"), members=new Map(), shown=new Set();
+const esc=s=>String(s??"");
+function topic(...parts){return [CONFIG.topicPrefix,room,...parts].map(x=>encodeURIComponent(x)).join("/")}
+function status(s){document.getElementById("status").textContent=s}
+function addMessage(m){
+ if(!m||!m.id||shown.has(m.id))return;shown.add(m.id);
+ const wrap=document.createElement("div");wrap.className="message-wrap"+(m.userId===clientId?" me":"");
+ const bubble=document.createElement("div");bubble.className="msg"+(m.userId===clientId?" me":"");
+ const who=document.createElement("b");who.textContent=esc(m.name)+"：";bubble.appendChild(who);
+ bubble.appendChild(document.createTextNode(esc(m.text)));
+ const time=document.createElement("div");time.className="time";time.textContent=new Date(m.time).toLocaleString();
+ wrap.append(bubble,time);chat.appendChild(wrap);chat.scrollTop=chat.scrollHeight;
+}
+function showMembers(){
+ const ul=document.getElementById("memberList");ul.replaceChildren();
+ for(const v of members.values()){const li=document.createElement("li");li.textContent=v.name;ul.appendChild(li)}
+ document.getElementById("users").textContent="参加人数: "+members.size;
+}
+async function loadGitHubHistory(){
+ try{
+  const r=await fetch(CONFIG.githubDataUrl+"?t="+Date.now(),{cache:"no-store"});
+  if(!r.ok)throw new Error("HTTP "+r.status);
+  const data=await r.json();
+  const list=(data.rooms&&data.rooms[room]&&data.rooms[room].messages)||[];
+  list.slice(-100).forEach(addMessage);
+  status("GitHub保存データを読み込みました（"+Math.min(list.length,100)+"件）");
+ }catch(e){status("GitHub履歴の読み込み失敗: "+e.message+"（初回や未設定の場合は正常です）")}
+}
+function publishRetained(subtopic,obj){
+ client.publish(topic(...subtopic),JSON.stringify(obj),{qos:1,retain:true});
+}
+function startChat(){
+ userName=document.getElementById("setName").value.trim();
+ room=document.getElementById("setRoom").value.trim();
+ if(!userName||!room){alert("ユーザー名とチャット名を入力してください");return}
+ started=true;document.getElementById("setup").style.display="none";
+ document.getElementById("top").style.display="block";
+ document.getElementById("profile").textContent=userName+" / "+room;
+ client=mqtt.connect(CONFIG.mqttUrl,{clientId:clientId,reconnectPeriod:3000,connectTimeout:10000});
+ client.on("connect",async()=>{
+  status("MQTT接続済み・GitHub履歴を取得中");
+  client.subscribe(topic("presence","+") ,{qos:1});
+  client.subscribe(topic("accounts","+") ,{qos:1});
+  await loadGitHubHistory();
+  const account={id:clientId,name:userName,room,updatedAt:Date.now()};
+  publishRetained(["accounts",clientId],account);
+  announce();document.getElementById("sendButton").disabled=false;
+ });
+ client.on("message",(t,p,packet)=>{
+  let d;try{d=JSON.parse(p.toString())}catch{return}
+  if(t.startsWith(topic("presence")+"/")||t.startsWith(topic("accounts")+"/")){
+   if(d.id&&d.name){members.set(d.id,d);showMembers()}
+  }else if(t.startsWith(topic("messages")+"/"))addMessage(d);
+ });
+ client.on("error",e=>status("MQTTエラー: "+e.message));
+ client.on("offline",()=>status("MQTT切断中…"));
+}
+function announce(){
+ const send=()=>publishRetained(["presence",clientId],{id:clientId,name:userName,room,time:Date.now()});
+ send();setInterval(()=>{if(client&&client.connected)send()},20000);
+}
+function sendMsg(){
+ const input=document.getElementById("msg"),text=input.value.trim();if(!text||!client?.connected)return;
+ const m={id:crypto.randomUUID(),userId:clientId,name:userName,text,time:Date.now(),room};
+ // メッセージごとに異なる Retained topic へ一時保存
+ publishRetained(["messages",m.id],m);
+ addMessage(m);input.value="";
+}
+document.getElementById("startButton").onclick=startChat;
+document.getElementById("sendButton").onclick=sendMsg;
+document.getElementById("msg").addEventListener("keydown",e=>{if(e.key==="Enter")sendMsg()});
+document.getElementById("reloadButton").onclick=loadGitHubHistory;
+</script></body></html>
